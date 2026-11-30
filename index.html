@@ -775,6 +775,37 @@ function diffChars(a, b) {
   while (j < m) { push("ins", b[j]); j++; }
   return ops;
 }
+function diffSequences(oldArr, newArr) {
+  // Sequence diff via LCS, the same algorithm as diffChars but over
+  // array elements instead of characters. Returns ops
+  // [{t: "same"|"del"|"ins", oldIdx, newIdx}] (0-based, -1 when that
+  // side has no element), in merged order — so both the old and the
+  // new line numbers ascend, and a reordered element reads as a
+  // delete + insert (a move) instead of two "same" lines with
+  // crossing numbers. Returns null when the DP table would be huge
+  // (over 4M cells); the caller then falls back to greedy matching.
+  // The flat Uint16 table is safe: n * m <= 4M implies
+  // min(n, m) <= 2000, so every LCS length fits in 16 bits.
+  const n = oldArr.length, m = newArr.length;
+  if (n * m > 4000000) return null;
+  const w = m + 1;
+  const dp = new Uint16Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * w + j] = oldArr[i] === newArr[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (oldArr[i] === newArr[j]) { ops.push({ t: "same", oldIdx: i, newIdx: j }); i++; j++; }
+    else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { ops.push({ t: "del", oldIdx: i, newIdx: -1 }); i++; }
+    else { ops.push({ t: "ins", oldIdx: -1, newIdx: j }); j++; }
+  }
+  while (i < n) { ops.push({ t: "del", oldIdx: i, newIdx: -1 }); i++; }
+  while (j < m) { ops.push({ t: "ins", oldIdx: -1, newIdx: j }); j++; }
+  return ops;
+}
 function buildDiffLines(oldTags, oldMembers, newTags, newMembers, oldGeom, newGeom) {
   // GitHub-style unified diff lines. Tag line: {kind, oldNo, newNo, key, value?/ops?/side?}.
   // Member line: {kind, oldNo, newNo, member}. Changed tags become a -/+ line pair.
@@ -794,20 +825,33 @@ function buildDiffLines(oldTags, oldMembers, newTags, newMembers, oldGeom, newGe
     } else tagLines.push({ kind: "same", oldNo: oldIdx.get(k), newNo: newIdx.get(k), key: k, value: newTags[k] });
   }
   const memberLines = [];
-  // Occurrence-aware matching, same pattern as way node refs below: match
-  // each new member to the earliest still-unused old position of the same
-  // member, so a duplicated member that survives once shows as one removed
-  // copy instead of vanishing from the diff entirely.
-  const oldQueues = new Map();
-  (oldMembers || []).forEach((m, i) => { const k = memberKey(m); if (!oldQueues.has(k)) oldQueues.set(k, []); oldQueues.get(k).push(i + 1); });
-  const usedOld = new Set();
-  for (const m of newMembers || []) {
-    const k = memberKey(m);
-    const q = oldQueues.get(k);
-    if (q && q.length) { const oldNo = q.shift(); usedOld.add(oldNo); memberLines.push({ kind: "same", oldNo, newNo: memberLines.length + 1, member: m }); }
-    else memberLines.push({ kind: "add", oldNo: "", newNo: memberLines.length + 1, member: m });
+  // LCS diff, so the lines come out in merged order and both line
+  // numbers ascend: a deleted member sits at its old position
+  // instead of at the end, and a reordered member reads as a move.
+  // Occurrence-aware by construction (LCS matches in order), so a
+  // duplicated member that survives once still shows one removed copy.
+  const memberOps = diffSequences((oldMembers || []).map(memberKey), (newMembers || []).map(memberKey));
+  if (memberOps) {
+    for (const op of memberOps) {
+      if (op.t === "same") memberLines.push({ kind: "same", oldNo: op.oldIdx + 1, newNo: op.newIdx + 1, member: newMembers[op.newIdx] });
+      else if (op.t === "del") memberLines.push({ kind: "del", oldNo: op.oldIdx + 1, newNo: "", member: oldMembers[op.oldIdx] });
+      else memberLines.push({ kind: "add", oldNo: "", newNo: op.newIdx + 1, member: newMembers[op.newIdx] });
+    }
+  } else {
+    // Giant relation (LCS table too big): greedy matching, the old
+    // behaviour — deleted lines land at the end, so their numbers
+    // can read out of order, but the diff still renders.
+    const oldQueues = new Map();
+    (oldMembers || []).forEach((m, i) => { const k = memberKey(m); if (!oldQueues.has(k)) oldQueues.set(k, []); oldQueues.get(k).push(i + 1); });
+    const usedOld = new Set();
+    for (const m of newMembers || []) {
+      const k = memberKey(m);
+      const q = oldQueues.get(k);
+      if (q && q.length) { const oldNo = q.shift(); usedOld.add(oldNo); memberLines.push({ kind: "same", oldNo, newNo: memberLines.length + 1, member: m }); }
+      else memberLines.push({ kind: "add", oldNo: "", newNo: memberLines.length + 1, member: m });
+    }
+    (oldMembers || []).forEach((m, i) => { if (!usedOld.has(i + 1)) memberLines.push({ kind: "del", oldNo: i + 1, newNo: "", member: m }); });
   }
-  (oldMembers || []).forEach((m, i) => { if (!usedOld.has(i + 1)) memberLines.push({ kind: "del", oldNo: i + 1, newNo: "", member: m }); });
   const geometryLines = [];
   const gType = (oldGeom && oldGeom.type) || (newGeom && newGeom.type);
   if (gType === "node") {
@@ -823,17 +867,29 @@ function buildDiffLines(oldTags, oldMembers, newTags, newMembers, oldGeom, newGe
   } else if (gType === "way") {
     const oldRefs = (oldGeom && oldGeom.nodeRefs) || [];
     const newRefs = (newGeom && newGeom.nodeRefs) || [];
-    // Occurrence-aware matching: closed ways repeat the first node, so match
-    // each new ref to the earliest still-unused old position of the same id.
-    const oldQueues = new Map();
-    oldRefs.forEach((r, i) => { if (!oldQueues.has(r)) oldQueues.set(r, []); oldQueues.get(r).push(i + 1); });
-    const used = new Set();
-    for (const r of newRefs) {
-      const q = oldQueues.get(r);
-      if (q && q.length) { const oldNo = q.shift(); used.add(oldNo); geometryLines.push({ kind: "same", oldNo, newNo: geometryLines.length + 1, ref: r }); }
-      else geometryLines.push({ kind: "add", oldNo: "", newNo: geometryLines.length + 1, ref: r });
+    // LCS diff, same as members above: a removed node sits at its
+    // old position instead of at the end. Occurrence-aware by
+    // construction (closed ways repeat the first node).
+    const refOps = diffSequences(oldRefs, newRefs);
+    if (refOps) {
+      for (const op of refOps) {
+        if (op.t === "same") geometryLines.push({ kind: "same", oldNo: op.oldIdx + 1, newNo: op.newIdx + 1, ref: newRefs[op.newIdx] });
+        else if (op.t === "del") geometryLines.push({ kind: "del", oldNo: op.oldIdx + 1, newNo: "", ref: oldRefs[op.oldIdx] });
+        else geometryLines.push({ kind: "add", oldNo: "", newNo: op.newIdx + 1, ref: newRefs[op.newIdx] });
+      }
+    } else {
+      // Giant way (LCS table too big): greedy matching, the old
+      // behaviour — deleted refs land at the end.
+      const oldQueues = new Map();
+      oldRefs.forEach((r, i) => { if (!oldQueues.has(r)) oldQueues.set(r, []); oldQueues.get(r).push(i + 1); });
+      const used = new Set();
+      for (const r of newRefs) {
+        const q = oldQueues.get(r);
+        if (q && q.length) { const oldNo = q.shift(); used.add(oldNo); geometryLines.push({ kind: "same", oldNo, newNo: geometryLines.length + 1, ref: r }); }
+        else geometryLines.push({ kind: "add", oldNo: "", newNo: geometryLines.length + 1, ref: r });
+      }
+      oldRefs.forEach((r, i) => { if (!used.has(i + 1)) geometryLines.push({ kind: "del", oldNo: i + 1, newNo: "", ref: r }); });
     }
-    oldRefs.forEach((r, i) => { if (!used.has(i + 1)) geometryLines.push({ kind: "del", oldNo: i + 1, newNo: "", ref: r }); });
   }
   return { tagLines, memberLines, geometryLines };
 }
